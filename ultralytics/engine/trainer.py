@@ -531,6 +531,7 @@ class BaseTrainer:
                 "version": __version__,
                 "license": "AGPL-3.0 (https://ultralytics.com/license)",
                 "docs": "https://docs.ultralytics.com",
+                **self.checkpoint_extra(),
             },
             buffer,
         )
@@ -544,6 +545,10 @@ class BaseTrainer:
             (self.wdir / f"epoch{self.epoch}.pt").write_bytes(serialized_ckpt)  # save epoch, i.e. 'epoch3.pt'
         # if self.args.close_mosaic and self.epoch == (self.epochs - self.args.close_mosaic - 1):
         #    (self.wdir / "last_mosaic.pt").write_bytes(serialized_ckpt)  # save mosaic checkpoint
+
+    def checkpoint_extra(self):
+        """Return additional state required by a specialized trainer."""
+        return {}
 
     def get_dataset(self):
         """

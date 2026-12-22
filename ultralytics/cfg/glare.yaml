@@ -1,0 +1,20 @@
+# Copy this file and set the experiment inputs. Paths use the current working directory.
+model_scale: null
+model_yaml: null
+variant: glare  # baseline, dcn, lska, glare (DCNv2 + LSKA)
+data_yaml: null
+imgsz: 640
+seed: 42
+distill:
+  enabled: false
+  teacher_factory: null  # importable.module:factory; the factory accepts a checkpoint Path
+  teacher_checkpoint: null
+  features: [p3]
+  teacher_channels: {}  # e.g. {p3: <exact teacher channel count>}
+  alpha: {p3: 1.0}
+  lambda_feature: 0.1
+nms:
+  mode: standard
+  threshold: null  # null uses the original Ultralytics iou setting
+train: {}  # standard Ultralytics overrides, e.g. device, batch, epochs or pretrained
+eval: {}  # standard Ultralytics overrides, e.g. device, batch or conf

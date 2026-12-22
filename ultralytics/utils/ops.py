@@ -179,6 +179,7 @@ def non_max_suppression(
     max_wh=7680,
     in_place=True,
     rotated=False,
+    nms_mode="standard",
 ):
     """
     Perform non-maximum suppression (NMS) on a set of boxes, with support for masks and multiple labels per box.
@@ -189,7 +190,7 @@ def non_max_suppression(
             output by a model, such as YOLO.
         conf_thres (float): The confidence threshold below which boxes will be filtered out.
             Valid values are between 0.0 and 1.0.
-        iou_thres (float): The IoU threshold below which boxes will be filtered out during NMS.
+        iou_thres (float): Overlap threshold above which lower-confidence boxes are suppressed.
             Valid values are between 0.0 and 1.0.
         classes (List[int]): A list of class indices to consider. If None, all classes will be considered.
         agnostic (bool): If True, the model is agnostic to the number of classes, and all
@@ -200,11 +201,12 @@ def non_max_suppression(
             output by a dataloader, with each label being a tuple of (class_index, x1, y1, x2, y2).
         max_det (int): The maximum number of boxes to keep after NMS.
         nc (int, optional): The number of classes output by the model. Any indices after this will be considered masks.
-        max_time_img (float): The maximum time (seconds) for processing one image.
+        max_time_img (float): Per-image time budget (seconds) for standard NMS.
         max_nms (int): The maximum number of boxes into torchvision.ops.nms().
         max_wh (int): The maximum box width and height in pixels.
         in_place (bool): If True, the input prediction tensor will be modified in place.
         rotated (bool): If Oriented Bounding Boxes (OBB) are being passed for NMS.
+        nms_mode (str): Overlap metric for axis-aligned NMS, either 'standard' or 'diou'.
 
     Returns:
         (List[torch.Tensor]): A list of length batch_size, where each element is a tensor of
@@ -216,6 +218,8 @@ def non_max_suppression(
     # Checks
     assert 0 <= conf_thres <= 1, f"Invalid Confidence threshold {conf_thres}, valid values are between 0.0 and 1.0"
     assert 0 <= iou_thres <= 1, f"Invalid IoU {iou_thres}, valid values are between 0.0 and 1.0"
+    if nms_mode not in {"standard", "diou"}:
+        raise ValueError(f"Invalid NMS mode {nms_mode!r}; expected 'standard' or 'diou'")
     if isinstance(prediction, (list, tuple)):  # YOLOv8 model in validation model, output = (inference_out, loss_out)
         prediction = prediction[0]  # select only inference output
     if classes is not None:
@@ -286,12 +290,17 @@ def non_max_suppression(
             x = x[x[:, 4].argsort(descending=True)[:max_nms]]  # sort by confidence and remove excess boxes
 
         # Batched NMS
-        c = x[:, 5:6] * (0 if agnostic else max_wh)  # classes
         scores = x[:, 4]  # scores
         if rotated:
+            c = x[:, 5:6] * (0 if agnostic else max_wh)
             boxes = torch.cat((x[:, :2] + c, x[:, 2:4], x[:, -1:]), dim=-1)  # xywhr
             i = nms_rotated(boxes, scores, iou_thres)
+        elif nms_mode == "diou":
+            from .glare_nms import diou_nms
+
+            i = diou_nms(x[:, :4], scores, x[:, 5], iou_thres, agnostic, max_det)
         else:
+            c = x[:, 5:6] * (0 if agnostic else max_wh)
             boxes = x[:, :4] + c  # boxes (offset by class)
             i = torchvision.ops.nms(boxes, scores, iou_thres)  # NMS
         i = i[:max_det]  # limit detections
@@ -309,7 +318,7 @@ def non_max_suppression(
         #         i = i[iou.sum(1) > 1]  # require redundancy
 
         output[xi] = x[i]
-        if (time.time() - t) > time_limit:
+        if (rotated or nms_mode == "standard") and (time.time() - t) > time_limit:
             LOGGER.warning(f"WARNING ⚠️ NMS time limit {time_limit:.3f}s exceeded")
             break  # time limit exceeded
 

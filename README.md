@@ -1,3 +1,5 @@
+# YOLO-distillation
+
 <div align="center">
   <h1>
     <a href="https://proceedings.neurips.cc/paper_files/paper/2025/file/7103444259031cc58051f8c9a4868533-Paper-Conference.pdf">
@@ -170,6 +172,37 @@ model = YOLO('yolov12{n/s/m/l/x}.pt')
 model.export(format="engine", half=True)  # or format="onnx"
 ```
 
+
+## Glare detection experiments
+
+Copy [the glare config](ultralytics/cfg/glare.yaml) and set `data_yaml` and `model_scale`, or specify a scaled `model_yaml`. Run these commands from the repository root.
+
+```bash
+python -m scripts.train_glare --config glare.yaml
+python -m scripts.train_glare --resume runs/detect/train/weights/last.pt
+python -m scripts.eval_glare --config glare.yaml --weights runs/detect/train/weights/best.pt
+python -m scripts.export_glare --weights runs/detect/train/weights/best.pt --output detector.pt
+yolo predict task=detect model=detector.pt source=images/ nms_mode=diou iou=0.45
+```
+
+`train.pretrained` can point to a YOLOv12 checkpoint of the same scale. Transfer maps Neck and Head weights by layer topology. The new DCNv2 kernels use torchvision initialization, with zero offset and mask logits (initial mask 0.5). The LSKA projection starts at identity and uses 5-tap and dilated 7-tap depthwise filters with dilation 3.
+
+For distillation, set `distill.enabled` and supply the checkpoint, feature channel counts and a `teacher_factory` in `module:function` form. The factory receives a checkpoint `Path` and returns an `EnhancementTeacher`. Its `forward_features` receives the augmented RGB batch in `[0, 1]`, handles teacher normalization and color order, and returns NCHW features named `p3`, `p4` or `p5`. Start with `p3` and `alpha: {p3: 1.0}`. Use `results.csv` to track raw MSE, weighted MSE and total loss per image alongside the original detection loss items.
+
+| Experiment | `variant` | Distill | NMS | Weights |
+| --- | --- | --- | --- | --- |
+| E0 | baseline | off | standard | Train |
+| E1 | dcn | off | standard | Train |
+| E2 | lska | off | standard | Train |
+| E3 | baseline | on | standard | Train |
+| E4 | baseline | off | diou | Reuse E0 |
+| E5 | glare | off | standard | Train |
+| E6 | glare | on | standard | Train |
+| E7 | glare | on | diou | Reuse E6 |
+
+Keep the dataset splits, seed, augmentation, optimizer and initialization policy fixed across runs. Choose `nms.threshold` using the validation split and use `--split test` for the final comparison. NMS defaults to `standard`. DIoU runs in Python postprocessing for both PyTorch and TorchScript inference. DCNv2 TorchScript artifacts require a compatible torchvision deformable convolution kernel at runtime.
+
+Run the focused tests with `python -m unittest tests.test_glare_model tests.test_glare_nms -v`.
 
 ## Demo
 

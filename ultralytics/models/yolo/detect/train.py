@@ -5,13 +5,16 @@ import random
 from copy import copy
 
 import numpy as np
+import torch
 import torch.nn as nn
 
 from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.engine.trainer import BaseTrainer
 from ultralytics.models import yolo
+from ultralytics.nn.glare import GlareDetectionModel
 from ultralytics.nn.tasks import DetectionModel
 from ultralytics.utils import LOGGER, RANK
+from ultralytics.utils.glare_distill import build_teacher, distill_settings
 from ultralytics.utils.plotting import plot_images, plot_labels, plot_results
 from ultralytics.utils.torch_utils import de_parallel, torch_distributed_zero_first
 
@@ -148,3 +151,78 @@ class DetectionTrainer(BaseTrainer):
         # 4 for mosaic augmentation
         max_num_obj = max(len(label["cls"]) for label in train_dataset.labels) * 4
         return super().auto_batch(max_num_obj)
+
+
+class GlareTrainer(DetectionTrainer):
+    """Train YOLOv12 glare variants with an optional teacher owned by the training process."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.teacher = None
+        self.lambda_feature, self.feature_alpha, _ = distill_settings(self.args.glare_distill)
+        if self.lambda_feature:
+            self.add_callback("on_train_epoch_start", self._reset_feature_metrics)
+            self.add_callback("on_train_batch_end", self._accumulate_feature_metrics)
+            self.add_callback("on_train_epoch_end", self._reduce_feature_metrics)
+
+    def get_model(self, cfg=None, weights=None, verbose=True):
+        model = GlareDetectionModel(cfg, nc=self.data["nc"], verbose=verbose, distill=self.args.glare_distill)
+        if weights is not None and not self.resume:
+            model.load(weights)
+        return model
+
+    def setup_model(self):
+        checkpoint = super().setup_model()
+        if self.resume:
+            if not checkpoint or checkpoint.get("optimizer") is None or "glare_student" not in checkpoint:
+                raise ValueError("GlareTrainer resume requires a resumable glare checkpoint such as last.pt")
+            self.model.load_state_dict(checkpoint["glare_student"], strict=True)
+        return checkpoint
+
+    def _setup_train(self, world_size):
+        if self.lambda_feature:
+            self.teacher = build_teacher(self.args.glare_distill, self.device)
+        super()._setup_train(world_size)
+
+    def preprocess_batch(self, batch):
+        batch = super().preprocess_batch(batch)
+        if self.teacher is not None and self.model.training:
+            with torch.no_grad(), torch.autocast(device_type=self.device.type, enabled=False):
+                features = self.teacher.forward_features(batch["img"].float())
+                if not isinstance(features, dict) or any(
+                    not isinstance(features.get(name), torch.Tensor) for name in self.feature_alpha
+                ):
+                    raise ValueError("Teacher must return tensors for every configured glare feature")
+                batch["teacher_features"] = {name: features[name].detach() for name in self.feature_alpha}
+        return batch
+
+    def _reset_feature_metrics(self, _trainer):
+        self._feature_totals = torch.zeros(4, device=self.device)
+
+    def _accumulate_feature_metrics(self, _trainer):
+        model = de_parallel(self.model)
+        self._feature_totals[:3] += model.feature_metrics
+        self._feature_totals[3] += 1
+
+    def _reduce_feature_metrics(self, _trainer):
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(self._feature_totals)
+
+    def save_metrics(self, metrics):
+        if self.lambda_feature:
+            raw, weighted, total = (self._feature_totals[:3] / self._feature_totals[3].clamp_min(1)).tolist()
+            metrics.update({"train/feature_raw": raw, "train/feature_weighted": weighted, "train/total_loss": total})
+        super().save_metrics(metrics)
+
+    def checkpoint_extra(self):
+        student = {key: value.detach().cpu() for key, value in de_parallel(self.model).state_dict().items()}
+        return {"glare_student": student}
+
+    def final_eval(self):
+        # Preserve resumable checkpoints and validate EMA weights via the regular validator.
+        if self.best.exists():
+            LOGGER.info(f"\nValidating {self.best}...")
+            self.validator.args.plots = self.args.plots
+            self.metrics = self.validator(model=self.best)
+            self.metrics.pop("fitness", None)
+            self.run_callbacks("on_fit_epoch_end")

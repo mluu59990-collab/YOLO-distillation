@@ -75,6 +75,7 @@ from .conv import (
     RepConv,
     SpatialAttention,
 )
+from .glare import C3k2DCNv2, LSKA, ModulatedDCNv2
 from .head import OBB, Classify, Detect, Pose, RTDETRDecoder, Segment, WorldDetect, v10Detect
 from .transformer import (
     AIFI,
@@ -117,6 +118,9 @@ __all__ = (
     "C3",
     "C2f",
     "C3k2",
+    "C3k2DCNv2",
+    "LSKA",
+    "ModulatedDCNv2",
     "SCDown",
     "C2fPSA",
     "C2PSA",
